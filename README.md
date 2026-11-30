@@ -79,3 +79,28 @@ GitHub 定时任务可能排队延迟。检查附件上传状态、大小和官�
   `83a92254a305745e80dc073e598298aff087a7543d53983c57ab77e5d90cf494`。
 - 原先整包 multipart 的超时不能靠延长客户端等待解决；现改用站点官方 TUS 工具。
   首次创建失败不自动重复 POST，分片允许受控重试；重跑先做公开摘要去重。
+
+## 无旧 ZIP 的 MaaEnd 文件清单（协议 v1）
+
+独立手动工作流 **生成 MaaEnd 签名文件清单** 从指定架构、通道的 GitHub 官方目标 ZIP
+生成清单，不下载任何旧包，也不运行 MaaEnd。官方资产大小和 SHA-256 必须匹配。
+现有 v2 增量包与定时发布不变。此工作流默认只生成 Actions artifact；只有官方仓库
+`main` 上显式勾选 `publish` 才写下载站。适配器端消费、预下载与安装不在本仓库实现。
+
+- ZIP 封装只有两个条目：`manifest.json`（UTF-8 的原始签名字节）及
+  `manifest.ed25519`（64 字节的原始 Ed25519 签名）。在官方仓库设置
+  `MAAEND_MANIFEST_PRIVATE_KEY`（PKCS#8 PEM）；客户端必须在自身发行版固定对应公钥，
+  不接收清单提供的密钥。发布密钥与上传 Access Key 分开。
+- 清单头包含 `version=1`、`mode=file-range`、`target_tag`、`arch`、
+  `channel`、`asset_name`、`target_size`、`target_sha256`。条目包含
+  `path`（ZIP 根相对路径、以 / 分隔）、解压后 `size` 和 `sha256`，
+  ZIP 内压缩数据的零基 `offset` / `compressed_size`，以及压缩 `method`
+  （0=stored、8=raw DEFLATE）。零长度条目不发起 Range。
+- 客户端以独立获取的 GitHub 官方资产为权威，验签并核对完整身份（标签、架构、通道、
+  资产名、大小和 SHA-256）。只从该官方资产读取区段；复用本地文件及下载的文件
+  均以解压内容的大小和 SHA-256 验证，并在独立暂存区校验完整目标文件集。
+  签名无效、清单缺失或身份不符均不可复用；由客户端走原完整包流程。
+- 公开地址使用同分类下独立的 `maaend-{arch}-{channel}-manifest` 通道槽，
+  不覆盖任何 `*-delta` 槽。它是每通道、每架构的当前清单，不是任意历史版本索引。
+  首次创建后需将返回的 ID 加入 `MAAEND_RELEASEOTA_FILE_IDS`；
+  发布成功以公开下载的字节 SHA-256 一致为准。

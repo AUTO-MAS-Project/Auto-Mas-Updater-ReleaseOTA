@@ -35,6 +35,11 @@ DEFAULT_FILE_IDS = {
     "maaend-x64-stable-delta": 124,
     "maaend-arm64-stable-delta": 125,
 }
+MANIFEST_KEYS = frozenset(
+    f"maaend-{arch}-{channel}-manifest"
+    for arch in ("x64", "arm64")
+    for channel in ("stable", "beta")
+)
 PUBLIC_PATHS = frozenset(
     f"/api/v1/files/maaend/ReleaseOTA/{key}/download" for key in FILE_KEYS
 )
@@ -100,16 +105,21 @@ def upload_chunks(file_id: int, token: str, source: Path) -> None:
     print(result.stdout.replace(token, "[REDACTED]").strip())
 
 
-def target() -> tuple[str, str]:
+def target(*, manifest: bool = False) -> tuple[str, str]:
     public_url = os.environ.get("AUTOMAS_PUBLIC_URL", "")
     token = os.environ.get("AUTOMAS_TOKEN", "")
     public = urlsplit(public_url)
+    paths = (
+        {f"/api/v1/files/maaend/ReleaseOTA/{key}/download" for key in MANIFEST_KEYS}
+        if manifest
+        else PUBLIC_PATHS
+    )
     if (
         public.scheme != "https"
         or public.netloc != urlsplit(BASE).netloc
         or public.query
         or public.fragment
-        or public.path not in PUBLIC_PATHS
+        or public.path not in paths
     ):
         raise PublishError("请配置 AUTOMAS_PUBLIC_URL 为下载站的固定公开下载地址")
     if not token.strip() or "\r" in token or "\n" in token:
@@ -133,15 +143,26 @@ async def matches(client: httpx.AsyncClient, url: str, expected: str) -> bool:
 
 
 def upload(
-    file_id: int | None, token: str, content: bytes, *, filename: str
+    file_id: int | None,
+    token: str,
+    content: bytes,
+    *,
+    filename: str,
+    manifest: bool = False,
 ) -> dict | None:
     upload_path = (
         f"/api/v1/user/files/{file_id}/versions"
         if file_id is not None
         else "/api/v1/user/files"
     )
-    if filename.removesuffix(".zip") not in FILE_KEYS or not filename.endswith(".zip"):
-        raise PublishError("只允许 MaaEnd ReleaseOTA 的四个增量文件")
+    keys = MANIFEST_KEYS if manifest else FILE_KEYS
+    if filename.removesuffix(".zip") not in keys or not filename.endswith(".zip"):
+        raise PublishError("只允许 MaaEnd ReleaseOTA 的对应文件")
+    description = (
+        "MaaEnd 官方发布包签名文件清单"
+        if manifest
+        else "MaaEnd 官方整包 SHA256 验证的多基准增量包"
+    )
     # 下载站文档推荐境外 runner 直接使用 Cloudflare 入口，避开 EdgeOne 跳转。
     url = UPLOAD_BASE + upload_path
     with tempfile.TemporaryDirectory(prefix="copilot-publish-") as directory:
@@ -194,7 +215,7 @@ def upload(
                         "--form-string",
                         "display_name=" + filename.removesuffix(".zip"),
                         "--form-string",
-                        "description=MaaEnd 官方整包 SHA256 验证的多基准增量包",
+                        f"description={description}",
                     ]
                 )
             config = "header = " + json.dumps(f"Authorization: Bearer {token}") + "\n"
@@ -259,10 +280,34 @@ def upload(
     raise PublishError("下载站上传重定向次数过多")
 
 
-async def publish(source: Path) -> None:
-    public_url, token = target()
+async def publish(source: Path, *, manifest: bool = False) -> None:
+    public_url, token = target(manifest=True) if manifest else target()
     filename = public_url.split("/")[-2] + ".zip"
+    if not 0 < source.stat().st_size <= MAX_BYTES:
+        raise PublishError("待发布文件大小不合法")
     content = source.read_bytes()
+    if manifest:
+        from .maaend_manifest import MAX_MANIFEST
+
+        if len(content) > MAX_MANIFEST:
+            raise PublishError("签名文件清单过大")
+        with zipfile.ZipFile(io.BytesIO(content)) as archive:
+            if (
+                sorted(archive.namelist()) != ["manifest.ed25519", "manifest.json"]
+                or archive.getinfo("manifest.ed25519").file_size != 64
+                or not 0 < archive.getinfo("manifest.json").file_size <= MAX_MANIFEST
+            ):
+                raise PublishError("签名文件清单封装无效")
+            info = json.loads(archive.read("manifest.json"))
+        if not isinstance(info, dict):
+            raise PublishError("签名文件清单不是对象")
+        arch = {"x86_64": "x64", "aarch64": "arm64"}.get(str(info.get("arch")))
+        if (
+            info.get("version") != 1
+            or info.get("mode") != "file-range"
+            or filename != f"maaend-{arch}-{info.get('channel')}-manifest.zip"
+        ):
+            raise PublishError("清单与下载站目标不一致")
     if not content or len(content) > MAX_BYTES:
         raise PublishError("增量包大小不合法")
     expected = hashlib.sha256(content).hexdigest()
@@ -298,11 +343,20 @@ async def publish(source: Path) -> None:
                 raise PublishError(
                     "请将首次创建返回的文件 ID 配置到 MAAEND_RELEASEOTA_FILE_IDS 仓库变量"
                 )
+        if manifest and file_id is not None:
+            await asyncio.to_thread(
+                upload, file_id, token, content, filename=filename, manifest=True
+            )
         if file_id is None:
             # TUS 不支持新建文件；小的空计划先建立记录，期间客户端安全全量。
-            data = await asyncio.to_thread(
-                upload, None, token, bootstrap(content), filename=filename
-            )
+            if manifest:
+                data = await asyncio.to_thread(
+                    upload, None, token, content, filename=filename, manifest=True
+                )
+            else:
+                data = await asyncio.to_thread(
+                    upload, None, token, bootstrap(content), filename=filename
+                )
             if not isinstance(data, dict) or type(data.get("id")) is not int:
                 raise PublishError("初始化目标未确认成功，请检查公开文件后重跑")
             keys = [
@@ -325,7 +379,7 @@ async def publish(source: Path) -> None:
                 or not isinstance(version.get("version_no"), int)
                 or data.get("published_version_no") != version["version_no"]
             ):
-                raise PublishError("增量包已上传但尚未发布，请使用有发布权限的账号凭证")
+                raise PublishError("文件已上传但尚未发布，请使用有发布权限的账号凭证")
             file_id = data["id"]
             print(
                 f"首次创建文件：{filename.removesuffix('.zip')} = {file_id}；请保存到 MAAEND_RELEASEOTA_FILE_IDS 仓库变量"
@@ -335,7 +389,8 @@ async def publish(source: Path) -> None:
                     stream.write(
                         f"\n首次创建文件 ID（后续更新需保存至 `MAAEND_RELEASEOTA_FILE_IDS` 仓库变量）：`{filename.removesuffix('.zip')}: {file_id}`\n"
                     )
-        await asyncio.to_thread(upload_chunks, file_id, token, source)
+        if not manifest:
+            await asyncio.to_thread(upload_chunks, file_id, token, source)
         for attempt in range(6):
             if await matches(client, public_url, expected):
                 print(f"下载站公开内容校验通过：{public_url}")
@@ -345,4 +400,4 @@ async def publish(source: Path) -> None:
                 return
             if attempt < 5:
                 await asyncio.sleep(5)
-    raise PublishError("公开下载内容与增量包不一致，请检查审核状态或 CDN 缓存")
+    raise PublishError("公开下载内容与待发布文件不一致，请检查审核状态或 CDN 缓存")
