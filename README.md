@@ -9,7 +9,7 @@ GitHub 不支持区间、超时、
 变化过大或重建失败时，再尝试本工作流发布的自建站字节增量；均不可用则全量。
 两条路径最后都必须通过从 GitHub 独立取得的官方整包大小和 SHA256，不运行 MaaEnd。
 
-工作流 **生成 MaaEnd 增量包并上传下载站** 在本仓库 `main` 手动运行。输入目标官方标签
+工作流 **生成 MaaEnd 增量包与签名清单** 在本仓库 `main` 手动运行。输入目标官方标签
 （留空选该通道最新版本）、架构 `x64` / `arm64` 和通道 `stable` / `beta`。
 同时按北京时间每天 **03:25 和 15:25** 自动轮询 GitHub（UTC `25 7,19 * * *`），
 每轮分别检查 x64 / arm64 的正式与测试通道，四个发布文件互不覆盖。
@@ -82,15 +82,18 @@ GitHub 定时任务可能排队延迟。检查附件上传状态、大小和官�
 
 ## 无旧 ZIP 的 MaaEnd 文件清单（协议 v1）
 
-独立手动工作流 **生成 MaaEnd 签名文件清单** 从指定架构、通道的 GitHub 官方目标 ZIP
-生成清单，不下载任何旧包，也不运行 MaaEnd。官方资产大小和 SHA-256 必须匹配。
-现有 v2 增量包与定时发布不变。此工作流默认只生成 Actions artifact；只有官方仓库
-`main` 上显式勾选 `publish` 才写下载站。适配器端消费、预下载与安装不在本仓库实现。
+签名清单和现有拆包共用 **生成 MaaEnd 增量包与签名清单** 的定时与架构／通道矩阵，
+但在独立作业运行：旧增量已是最新、缺少基准或生成失败，都不拦签名清单。
+清单只需官方目标 ZIP，不下载旧包，不运行 MaaEnd。必须核对官方资产大小和 SHA-256。
+在官方仓库配置 `MAAEND_MANIFEST_ENABLED=true` 后，定时任务自动发布清单；
+手动运行额外勾选 `publish_manifest` 才同时发布。现有 v2 增量作业不变。
+适配器端下载、预下载与安装不在本仓库实现。
 
 - ZIP 封装只有两个条目：`manifest.json`（UTF-8 的原始签名字节）及
   `manifest.ed25519`（64 字节的原始 Ed25519 签名）。在官方仓库设置
-  `MAAEND_MANIFEST_PRIVATE_KEY`（PKCS#8 PEM）；客户端必须在自身发行版固定对应公钥，
-  不接收清单提供的密钥。发布密钥与上传 Access Key 分开。
+  Secret `MAAEND_MANIFEST_PRIVATE_KEY`（PKCS#8 PEM）及变量 `MAAEND_MANIFEST_PUBLIC_KEY`
+  （对应的 PEM 公钥）；客户端必须在自身发行版固定公钥，不接收清单提供的密钥。
+  私钥只传给签名步骤，与下载站 Access Key 分开。
 - 清单头包含 `version=1`、`mode=file-range`、`target_tag`、`arch`、
   `channel`、`asset_name`、`target_size`、`target_sha256`。条目包含
   `path`（ZIP 根相对路径、以 / 分隔）、解压后 `size` 和 `sha256`，
@@ -100,7 +103,17 @@ GitHub 定时任务可能排队延迟。检查附件上传状态、大小和官�
   资产名、大小和 SHA-256）。只从该官方资产读取区段；复用本地文件及下载的文件
   均以解压内容的大小和 SHA-256 验证，并在独立暂存区校验完整目标文件集。
   签名无效、清单缺失或身份不符均不可复用；由客户端走原完整包流程。
-- 公开地址使用同分类下独立的 `maaend-{arch}-{channel}-manifest` 通道槽，
-  不覆盖任何 `*-delta` 槽。它是每通道、每架构的当前清单，不是任意历史版本索引。
+- GitHub Release 首选地址：
+  `https://github.com/AUTO-MAS-Project/Auto-Mas-Updater-ReleaseOTA/releases/download/maaend-manifest-v1-{target_tag}-{arch}-{target_sha256}/maaend.manifest.zip`。
+  其中 `arch` 为 `x86_64` / `aarch64`，摘要为完整 64 位十六进制。工作流不覆盖旧资产；
+  已有资产通过固定公钥和身份验证后直接复用，不重新下载官方 ZIP。Release 不标为 latest。
+- Data 站备选地址：
+  `https://data.auto-mas.top/api/v1/files/maaend/ReleaseOTA/maaend-{arch}-{channel}-manifest/download`，
+  这里的 `arch` 为 `x64` / `arm64`。独立槽位不覆盖 `*-delta`，只代表该通道的当前清单。
   首次创建后需将返回的 ID 加入 `MAAEND_RELEASEOTA_FILE_IDS`；
-  发布成功以公开下载的字节 SHA-256 一致为准。
+  两处各自回读，Data 必须与已验签的同一产物逐字节一致。历史标签可以用 GitHub 精确地址；
+  手动发布历史标签会更新 Data 通道槽，日常不要勾选发布历史标签。
+- 客户端建议主动给 GitHub 清单一个短超时；404、超时或验签／身份不符就尝试 Data。
+  Data 的验签或目标摘要不符也不能用，继续走现有下载备用路径。这个镜像只镜像清单，
+  不托管官方 ZIP 字节；若 GitHub 的 ZIP Range 也失败，客户端应继续尝试原 Data 站增量包
+  （在适用基准存在时），再走原全量回退，而不是用旧清单或跳过校验。
