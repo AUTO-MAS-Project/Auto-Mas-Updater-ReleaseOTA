@@ -1,4 +1,4 @@
-name: 生成 MaaEnd 增量包并上传下载站
+name: 生成 MaaEnd 增量包与签名清单
 
 on:
   schedule:
@@ -22,6 +22,11 @@ on:
         options: [stable, beta]
       force:
         description: 已发布清单相同时仍重新制包
+        type: boolean
+        default: false
+
+      publish_manifest:
+        description: 手动运行时也发布签名清单到 GitHub Release 与 Data 站
         type: boolean
         default: false
 
@@ -94,3 +99,94 @@ jobs:
           python -c "import asyncio; from pathlib import Path;
           from release_ota.publish import publish;
           asyncio.run(publish(Path('.delta-output/maaend.delta.zip')))"
+
+  manifest:
+    if: >-
+      github.repository == 'AUTO-MAS-Project/Auto-Mas-Updater-ReleaseOTA' &&
+      github.ref == 'refs/heads/main' &&
+      vars.MAAEND_MANIFEST_ENABLED == 'true' &&
+      (github.event_name == 'schedule' || inputs.publish_manifest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ github.event_name == 'schedule' && fromJSON('["x64","arm64"]') || fromJSON(format('["{0}"]', inputs.arch)) }}
+        channel: ${{ github.event_name == 'schedule' && fromJSON('["stable","beta"]') || fromJSON(format('["{0}"]', inputs.channel)) }}
+    concurrency:
+      group: maaend-manifest-${{ matrix.arch }}-${{ matrix.channel }}
+      cancel-in-progress: false
+    env:
+      ARCH: ${{ matrix.arch == 'x64' && 'x86_64' || 'aarch64' }}
+      CHANNEL: ${{ matrix.channel }}
+      MAAEND_MANIFEST_PUBLIC_KEY: ${{ vars.MAAEND_MANIFEST_PUBLIC_KEY }}
+      PYTHONPATH: src
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install httpx==0.28.1
+      - name: 解析官方目标，尝试复用已发布清单
+        id: plan
+        env:
+          TARGET_TAG: ${{ inputs.target_tag }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: >-
+          python -m release_ota.manifest_release plan --target-tag "$TARGET_TAG"
+          --channel "$CHANNEL" --arch "$ARCH" --identity identity.json --bundle maaend.manifest.zip
+      - name: 校验官方 ZIP 并生成目标文件清单
+        if: steps.plan.outputs.ready == 'true' && steps.plan.outputs.exists == 'false'
+        env:
+          TARGET_TAG: ${{ steps.plan.outputs.target_tag }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: >-
+          python -m release_ota.maaend_manifest generate --target-tag "$TARGET_TAG"
+          --channel "$CHANNEL" --arch "$ARCH" --output manifest.json
+      - name: 签名并本机验签
+        if: steps.plan.outputs.ready == 'true' && steps.plan.outputs.exists == 'false'
+        env:
+          MAAEND_MANIFEST_PRIVATE_KEY: ${{ secrets.MAAEND_MANIFEST_PRIVATE_KEY }}
+        run: >-
+          python -m release_ota.maaend_manifest sign --input manifest.json
+          --output maaend.manifest.zip
+      - name: 用固定公钥核对签名与目标身份
+        if: steps.plan.outputs.ready == 'true'
+        id: verify
+        run: >-
+          python -m release_ota.manifest_release verify
+          --identity identity.json --bundle maaend.manifest.zip
+      - name: 发布 GitHub Release（不覆盖现有资产）
+        if: steps.verify.outcome == 'success' && steps.plan.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.plan.outputs.release_tag }}
+        run: |
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null; then
+            gh release upload "$RELEASE_TAG" maaend.manifest.zip --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$RELEASE_TAG" maaend.manifest.zip --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" --title "$RELEASE_TAG" --notes "Signed MaaEnd file-range manifest." --latest=false
+          fi
+          for attempt in 1 2 3 4; do
+            if python -m release_ota.manifest_release readback \
+                --identity identity.json --bundle maaend.manifest.zip; then
+              exit 0
+            fi
+            sleep 5
+          done
+          exit 1
+      - name: 同字节镜像到 Data 站并回读
+        if: ${{ !cancelled() && steps.verify.outcome == 'success' }}
+        env:
+          AUTOMAS_MANIFEST_TOKEN: ${{ secrets[format('AUTOMAS_MAAEND_MANIFEST_{0}_{1}_TOKEN', matrix.arch, matrix.channel)] }}
+          AUTOMAS_PUBLIC_URL: https://data.auto-mas.top/api/v1/files/maaend/ReleaseOTA/maaend-${{ matrix.arch }}-${{ matrix.channel }}-manifest/download
+        run: >-
+          python -c "import asyncio; from pathlib import Path;
+          from release_ota.publish import publish;
+          asyncio.run(publish(Path('maaend.manifest.zip'), manifest=True))"
