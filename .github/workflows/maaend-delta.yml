@@ -184,8 +184,7 @@ jobs:
       - name: 同字节镜像到 Data 站并回读
         if: ${{ !cancelled() && steps.verify.outcome == 'success' }}
         env:
-          AUTOMAS_TOKEN: ${{ secrets.AUTOMAS_MAAEND_DELTA_TOKEN }}
-          AUTOMAS_FILE_IDS: ${{ vars.MAAEND_RELEASEOTA_FILE_IDS }}
+          AUTOMAS_MANIFEST_TOKEN: ${{ secrets[format('AUTOMAS_MAAEND_MANIFEST_{0}_{1}_TOKEN', matrix.arch, matrix.channel)] }}
           AUTOMAS_PUBLIC_URL: https://data.auto-mas.top/api/v1/files/maaend/ReleaseOTA/maaend-${{ matrix.arch }}-${{ matrix.channel }}-manifest/download
         run: >-
           python -c "import asyncio; from pathlib import Path;

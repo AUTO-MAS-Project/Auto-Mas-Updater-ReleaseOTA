@@ -141,7 +141,7 @@ class ManifestTests(unittest.TestCase):
             BASE + "/api/v1/files/maaend/ReleaseOTA/maaend-x64-beta-manifest/download"
         )
         with patch.dict(
-            os.environ, AUTOMAS_PUBLIC_URL=manifest_url, AUTOMAS_TOKEN="test"
+            os.environ, AUTOMAS_PUBLIC_URL=manifest_url, AUTOMAS_MANIFEST_TOKEN="test"
         ):
             self.assertEqual(target(manifest=True), (manifest_url, "test"))
             with self.assertRaises(PublishError):
@@ -149,20 +149,47 @@ class ManifestTests(unittest.TestCase):
         with patch.dict(
             os.environ,
             AUTOMAS_PUBLIC_URL=manifest_url.replace("-manifest/", "-delta/"),
-            AUTOMAS_TOKEN="test",
+            AUTOMAS_MANIFEST_TOKEN="test",
         ):
             with self.assertRaises(PublishError):
                 target(manifest=True)
 
 
 class ManifestPublishTests(unittest.IsolatedAsyncioTestCase):
-    async def test_signed_bundle_uses_own_slot_without_delta_bootstrap(self):
+    async def test_manifest_target_identity_is_bound_before_any_upload(self):
         import httpx
 
         from release_ota import publish as publisher
 
         key = "maaend-x64-beta-manifest"
         url = BASE + f"/api/v1/files/maaend/ReleaseOTA/{key}/download"
+        preflight = publisher.UPLOAD_BASE + publisher.MANIFEST_UPLOAD_PREFIX + key
+        detail = {
+            "id": 51,
+            "project_key": "maaend",
+            "category_key": "ReleaseOTA",
+            "file_key": key,
+        }
+        scenarios = {
+            "correct": (200, detail, "test"),
+            "delta key": (
+                200,
+                {**detail, "file_key": key.replace("-manifest", "-delta")},
+                "test",
+            ),
+            "other channel": (
+                200,
+                {**detail, "file_key": key.replace("-beta-", "-stable-")},
+                "test",
+            ),
+            "other project": (200, {**detail, "project_key": "other"}, "test"),
+            "other category": (200, {**detail, "category_key": "other"}, "test"),
+            "missing id": (200, {**detail, "id": None}, "test"),
+            "denied credential": (403, detail, "test"),
+            "legacy server or missing target": (404, detail, "test"),
+            "redirect": (307, detail, "test"),
+            "missing key cannot fall back to delta credential": (200, detail, ""),
+        }
         with tempfile.TemporaryDirectory() as temp:
             bundle = Path(temp) / "manifest.zip"
             with zipfile.ZipFile(bundle, "w") as archive:
@@ -178,46 +205,96 @@ class ManifestPublishTests(unittest.IsolatedAsyncioTestCase):
                     ),
                 )
                 archive.writestr("manifest.ed25519", bytes(64))
-            for existing in (False, True):
-                detail = {
-                    "project_key": "maaend",
-                    "category_key": "ReleaseOTA",
-                    "file_key": key,
-                }
-                client = unittest.mock.MagicMock()
-                client.__aenter__.return_value = client
-                client.get = unittest.mock.AsyncMock(
-                    return_value=httpx.Response(
-                        200 if existing else 404,
-                        json={"data": detail},
-                        request=httpx.Request("GET", url.removesuffix("/download")),
+
+            for label, (status, record, token) in scenarios.items():
+                calls = []
+
+                def respond(request):
+                    calls.append(str(request.url))
+                    self.assertEqual(request.method, "GET")
+                    self.assertEqual(str(request.url), preflight)
+                    self.assertEqual(request.headers["Authorization"], "Bearer test")
+                    return httpx.Response(
+                        status,
+                        json={"code": 0, "data": record},
+                        headers={"Location": "https://example.test/"},
                     )
-                )
-                reply = {
-                    **detail,
-                    "id": 51,
-                    "version": {"version_no": 1, "review_status": "approved"},
-                    "published_version_no": 1,
-                }
+
+                original = publisher.httpx.AsyncClient
                 with (
-                    self.subTest(existing=existing),
+                    self.subTest(case=label),
                     patch.dict(
                         os.environ,
                         AUTOMAS_PUBLIC_URL=url,
-                        AUTOMAS_TOKEN="test",
-                        AUTOMAS_FILE_IDS=json.dumps({key: 51}),
+                        AUTOMAS_MANIFEST_TOKEN=token,
+                        AUTOMAS_TOKEN="legacy-delta-key",
+                        # Deliberately maps the public manifest name to a legacy delta ID.
+                        AUTOMAS_FILE_IDS=json.dumps({key: 116}),
                     ),
-                    patch.object(publisher.httpx, "AsyncClient", return_value=client),
+                    patch.object(
+                        publisher.httpx,
+                        "AsyncClient",
+                        side_effect=lambda **kw: original(
+                            **kw, transport=httpx.MockTransport(respond)
+                        ),
+                    ),
                     patch.object(publisher, "matches", side_effect=[False, True]),
-                    patch.object(publisher, "upload", return_value=reply) as upload,
+                    patch.object(publisher, "upload") as upload,
                     patch.object(publisher, "upload_chunks") as tus,
                 ):
-                    await publisher.publish(bundle, manifest=True)
-                    upload.assert_called_once_with(
-                        51 if existing else None,
-                        "test",
-                        bundle.read_bytes(),
-                        filename=key + ".zip",
-                        manifest=True,
-                    )
+                    if label == "correct":
+                        await publisher.publish(bundle, manifest=True)
+                        upload.assert_called_once_with(
+                            51,
+                            "test",
+                            bundle.read_bytes(),
+                            filename=key + ".zip",
+                            manifest=True,
+                        )
+                    else:
+                        with self.assertRaises(PublishError):
+                            await publisher.publish(bundle, manifest=True)
+                        upload.assert_not_called()
+                    self.assertEqual(calls, [preflight] if token else [])
                     tus.assert_not_called()
+
+    def test_manifest_upload_posts_to_slug_path_not_numeric_id_or_create(self):
+        from release_ota import publish as publisher
+
+        key = "maaend-x64-beta-manifest"
+        file_id = 51
+        detail = {
+            "version": {},
+            "id": file_id,
+            "project_key": "maaend",
+            "category_key": "ReleaseOTA",
+            "file_key": key,
+        }
+
+        def execute(command, **kwargs):
+            self.assertEqual(
+                command[-1],
+                publisher.UPLOAD_BASE
+                + publisher.MANIFEST_UPLOAD_PREFIX
+                + key
+                + "/versions",
+            )
+            self.assertNotIn("test-key", " ".join(command))
+            self.assertIn("Authorization: Bearer test-key", kwargs["input"])
+            Path(command[command.index("--output") + 1]).write_text(
+                json.dumps({"code": 0, "data": detail}), encoding="utf-8"
+            )
+            return subprocess.CompletedProcess(command, 0, stdout="201")
+
+        with patch.object(publisher.subprocess, "run", side_effect=execute) as run:
+            self.assertEqual(
+                publisher.upload(
+                    file_id, "test-key", b"ZIP", filename=key + ".zip", manifest=True
+                ),
+                detail,
+            )
+            with self.assertRaises(PublishError):
+                publisher.upload(
+                    None, "test-key", b"ZIP", filename=key + ".zip", manifest=True
+                )
+            run.assert_called_once()

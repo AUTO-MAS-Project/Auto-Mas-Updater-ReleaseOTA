@@ -110,7 +110,13 @@ GitHub 定时任务可能排队延迟。检查附件上传状态、大小和官�
 - Data 站备选地址：
   `https://data.auto-mas.top/api/v1/files/maaend/ReleaseOTA/maaend-{arch}-{channel}-manifest/download`，
   这里的 `arch` 为 `x64` / `arm64`。独立槽位不覆盖 `*-delta`，只代表该通道的当前清单。
-  首次创建后需将返回的 ID 加入 `MAAEND_RELEASEOTA_FILE_IDS`；
+  Data 后端须部署按公开路径核验并上传的 `/api/v1/user/files/upload-targets/{project}/{category}/{key}`
+  接口（上传路径另加 `/versions`）。维护者先在 Data 站创建四个对应清单槽位，为每个槽位单独
+  创建仅授权该文件的 Access Key，并按架构、通道保存为
+  `AUTOMAS_MAAEND_MANIFEST_X64_STABLE_TOKEN`、`AUTOMAS_MAAEND_MANIFEST_X64_BETA_TOKEN`、
+  `AUTOMAS_MAAEND_MANIFEST_ARM64_STABLE_TOKEN`、`AUTOMAS_MAAEND_MANIFEST_ARM64_BETA_TOKEN`。
+  不复用旧增量密钥，不需要配置清单的数字 ID。发版前以同一密钥核验项目、分组和文件键；
+  接口未部署、目标不匹配或凭证未配置时，不发出 Data 上传请求，GitHub 发布不受影响。
   两处各自回读，Data 必须与已验签的同一产物逐字节一致。历史标签可以用 GitHub 精确地址；
   手动发布历史标签会更新 Data 通道槽，日常不要勾选发布历史标签。
 - 客户端建议主动给 GitHub 清单一个短超时；404、超时或验签／身份不符就尝试 Data。
